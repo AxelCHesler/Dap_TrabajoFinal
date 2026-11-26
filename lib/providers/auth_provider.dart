@@ -1,92 +1,119 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_application_1/entities/users.dart';
 
-class AuthState {
-  final List<User> users;
-  final User? currentUser;
+final authProvider = StreamProvider<Usuario?>((ref) {
+  final auth = FirebaseAuth.instance;
+  final firestore = FirebaseFirestore.instance;
 
-  const AuthState({this.users = const [], this.currentUser});
+  return auth.authStateChanges().asyncExpand((firebaseUser) {
+    if (firebaseUser == null) {
+      return Stream.value(null);
+    }
 
-  AuthState copyWith({
-    List<User>? users,
-    User? currentUser,
-    bool clearUser = false,
-  }) {
-    return AuthState(
-      users: users ?? this.users,
-      currentUser: clearUser ? null : (currentUser ?? this.currentUser),
-    );
+    return firestore
+        .collection('users')
+        .doc(firebaseUser.uid)
+        .snapshots()
+        .map((doc) {
+      if (doc.exists && doc.data() != null) {
+        return Usuario.fromFirestore(doc);
+      }
+
+      return Usuario(
+        id: firebaseUser.uid,
+        nombre: firebaseUser.displayName ?? 'Usuario',
+        email: firebaseUser.email ?? '',
+      );
+    });
+  });
+});
+
+final authControllerProvider = Provider<AuthController>((ref) {
+  return AuthController(
+    FirebaseAuth.instance,
+    FirebaseFirestore.instance,
+  );
+});
+
+class AuthController {
+  final FirebaseAuth _auth;
+  final FirebaseFirestore _firestore;
+
+  AuthController(this._auth, this._firestore);
+
+  Future<String?> login({
+    required String email,
+    required String password,
+  }) async {
+    try {
+      await _auth.signInWithEmailAndPassword(
+        email: email.trim(),
+        password: password,
+      );
+      return null;
+    } on FirebaseAuthException catch (e) {
+      return _traducirError(e.code);
+    } catch (_) {
+      return 'Ocurrió un error inesperado al iniciar sesión.';
+    }
   }
-}
 
-class AuthNotifier extends StateNotifier<AuthState> {
-  AuthNotifier() : super(const AuthState());
-
-  /// Devuelve null si el registro fue exitoso, o un mensaje de error.
-  String? register({
+  Future<String?> register({
     required String nombre,
     required String email,
     required String password,
-    required String confirmPassword,
-  }) {
-    if (nombre.trim().isEmpty || email.trim().isEmpty || password.isEmpty) {
-      return "Todos los campos son obligatorios.";
-    }
-    if (!email.contains("@") || !email.contains(".")) {
-      return "Ingresá un email válido.";
-    }
-    if (password.length < 6) {
-      return "La contraseña debe tener al menos 6 caracteres.";
-    }
-    if (password != confirmPassword) {
-      return "Las contraseñas no coinciden.";
-    }
-    final existe = state.users.any(
-      (u) => u.email.toLowerCase() == email.trim().toLowerCase(),
-    );
-    if (existe) {
-      return "Ya existe un usuario registrado con ese email.";
-    }
+  }) async {
+    try {
+      final credential = await _auth.createUserWithEmailAndPassword(
+        email: email.trim(),
+        password: password,
+      );
 
-    final nuevoUsuario = User(
-      id: DateTime.now().microsecondsSinceEpoch.toString(),
-      nombre: nombre.trim(),
-      email: email.trim(),
-      password: password,
-    );
+      final user = credential.user;
+      if (user != null) {
+        await user.updateDisplayName(nombre.trim());
 
-    state = state.copyWith(users: [...state.users, nuevoUsuario]);
-    return null;
-  }
+        final nuevoUsuario = Usuario(
+          id: user.uid,
+          nombre: nombre.trim(),
+          email: email.trim(),
+        );
 
-  /// Devuelve null si el login fue exitoso, o un mensaje de error.
-  String? login({required String email, required String password}) {
-    if (email.trim().isEmpty || password.isEmpty) {
-      return "Ingresá email y contraseña.";
-    }
-
-    User? encontrado;
-    for (final u in state.users) {
-      if (u.email.toLowerCase() == email.trim().toLowerCase() &&
-          u.password == password) {
-        encontrado = u;
-        break;
+        await _firestore
+            .collection('users')
+            .doc(user.uid)
+            .set(nuevoUsuario.toFirestore());
       }
+      return null;
+    } on FirebaseAuthException catch (e) {
+      return _traducirError(e.code);
+    } catch (_) {
+      return 'Ocurrió un error inesperado al registrarte.';
     }
-
-    if (encontrado == null) {
-      return "Email o contraseña incorrectos.";
-    }
-
-    state = state.copyWith(currentUser: encontrado);
-    return null;
   }
 
-  void logout() {
-    state = state.copyWith(clearUser: true);
+  Future<void> logout() async {
+    await _auth.signOut();
+  }
+
+  String _traducirError(String code) {
+    switch (code) {
+      case 'invalid-email':
+        return 'El correo electrónico no es válido.';
+      case 'user-not-found':
+      case 'wrong-password':
+      case 'invalid-credential':
+        return 'Correo o contraseña incorrectos.';
+      case 'email-already-in-use':
+        return 'Ya existe una cuenta con ese correo.';
+      case 'weak-password':
+        return 'La contraseña debe tener al menos 6 caracteres.';
+      case 'too-many-requests':
+        return 'Demasiados intentos. Probá de nuevo en unos minutos.';
+      default:
+        return 'Error de autenticación ($code).';
+    }
   }
 }
-
-final authProvider = StateNotifierProvider<AuthNotifier, AuthState>((ref) {
-  return AuthNotifier();
-});
